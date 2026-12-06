@@ -306,6 +306,16 @@ wss.on('connection', socket => {
       const code = cleanRoom(message.room);
       if (!code) { send(socket, { t: 'err', code: 'room', msg: 'Informe o código da sala.' }); return; }
       if (code !== OFFICIAL_ROOM && !OPEN_ROOMS) { send(socket, { t: 'err', code: 'room', msg: 'Agora só existe o servidor oficial ' + OFFICIAL_ROOM + '. Atualize o jogo ou use esse código de sala.' }); return; }
+      // Mesmo aparelho entrando de novo (saiu e voltou rápido, ou o app foi fechado sem avisar): a conexão antiga
+      // sai na hora, para não ficar um clone parado no servidor até a conexão velha expirar.
+      const cid43 = typeof message.cid === 'string' && /^[A-Za-z0-9_-]{8,40}$/.test(message.cid) ? message.cid : null;
+      const oldRoom43 = cid43 && rooms.get(code);
+      if (oldRoom43) for (const other of [...oldRoom43.values()]) {
+        if (other === player || other.cid !== cid43) continue;
+        leave(other);
+        try { send(other.socket, { t: 'err', code: 'replaced', msg: 'Você entrou de novo no servidor por outra conexão.' }); } catch {}
+        try { other.socket.terminate(); } catch {}
+      }
       let room = rooms.get(code);
       if (!room) {
         if (rooms.size >= MAX_ROOMS) { send(socket, { t: 'err', code: 'busy', msg: 'Servidor cheio. Tente mais tarde.' }); return; }
