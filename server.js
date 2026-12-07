@@ -7,6 +7,7 @@
 // sai do inventário dele (sem duplicar).
 // Uso: PORT=8080 node server.js
 import http from 'node:http';
+import fs from 'node:fs';
 import { WebSocketServer } from 'ws';
 
 const PORT = Number(process.env.PORT) || 8080;
@@ -58,6 +59,35 @@ let connections = 0, nextId = 1, relayed = 0;
 const cleanRoom = value => String(value ?? '').toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
 const cleanName = value => String(value ?? '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 24) || 'Sobrevivente';
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// ---------- ADM (código de ADM do jogo) e banimentos ----------
+// O jogo manda o código digitado ('adm'); só quem o servidor confirmar pode ficar no modo espectador (some para
+// todos os jogadores, de qualquer versão do jogo: para eles é como se tivesse saído) e banir pelo chat
+// (/ban apelido, /unban apelido). Banimento: 15 dias, pelo aparelho e pelo apelido. Errar o código 5 vezes
+// bloqueia novas tentativas daquele endereço por 10 minutos. ADMIN_CODE no painel do servidor troca o código.
+const ADMIN_CODE = String(process.env.ADMIN_CODE || '0611');
+const BAN_MS = 15 * 24 * 60 * 60 * 1000;
+const BAN_FILE = process.env.BAN_FILE || new URL('./bans.json', import.meta.url).pathname;
+const bans = new Map();            // apelido em minúsculas -> { name, cids: [], until }
+const admFails = new Map();        // endereço -> { n, until }
+const banKey = name => cleanName(name).toLowerCase();
+function liveBans(time = Date.now()) { for (const [key, b] of bans) if (!(b.until > time)) bans.delete(key); return [...bans.values()]; }
+function saveBans() { try { fs.writeFileSync(BAN_FILE, JSON.stringify(liveBans())); } catch {} }
+function mergeBan(b, time = Date.now()) {
+  if (!isObject(b) || typeof b.name !== 'string') return false;
+  const until = Math.min(Number(b.until) || 0, time + BAN_MS + 3600000);
+  if (!(until > time)) return false;
+  const key = banKey(b.name), old = bans.get(key), cids = new Set([...(old?.cids || []), ...(Array.isArray(b.cids) ? b.cids : [])].filter(c => typeof c === 'string' && /^[A-Za-z0-9_-]{8,40}$/.test(c)));
+  bans.set(key, { name: cleanName(b.name), cids: [...cids].slice(-8), until: Math.max(until, old?.until || 0) });
+  return true;
+}
+function banOf(cid, name, time = Date.now()) {
+  const key = banKey(name);
+  for (const b of liveBans(time)) if (banKey(b.name) === key || (cid && b.cids.includes(cid))) return b;
+  return null;
+}
+const banMessage = b => 'Você foi banido do servidor até ' + new Date(b.until).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) + '.';
+try { for (const b of JSON.parse(fs.readFileSync(BAN_FILE, 'utf8'))) mergeBan(b); } catch {}
 
 function send(socket, message) {
   if (socket.readyState === 1 && socket.bufferedAmount < 512 * 1024) socket.send(JSON.stringify(message));
@@ -270,8 +300,9 @@ server.on('upgrade', (request, socket, head) => {
   wss.handleUpgrade(request, socket, head, ws => wss.emit('connection', ws, request));
 });
 
-wss.on('connection', socket => {
+wss.on('connection', (socket, request) => {
   connections++;
+  const ip = String(request?.headers?.['x-forwarded-for'] || '').split(',')[0].trim() || request?.socket?.remoteAddress || '?';
   const player = { id: null, name: 'Sobrevivente', room: null, socket, state: null, stateAt: 0, profile: null, last: Date.now(), bucket: RATE_PER_SECOND, bucketAt: Date.now(), bytes: BYTE_RATE, bytesAt: Date.now(), lastChat: 0, lastHello: 0, lastProfile: 0, lastPos: null };
   socket._socket?.setNoDelay?.(true);   // sem agrupamento de pacotes: menor latência
 
@@ -322,18 +353,28 @@ wss.on('connection', socket => {
         room = new Map(); rooms.set(code, room);
       }
       if (room.size >= MAX_ROOM_PLAYERS) { send(socket, { t: 'err', code: 'full', msg: 'O servidor está cheio (' + MAX_ROOM_PLAYERS + ' jogadores). Tente de novo daqui a pouco.' }); return; }
+      const banned = banOf(cid43, message.name);
+      if (banned) { send(socket, { t: 'err', code: 'banned', until: banned.until, msg: banMessage(banned) }); return; }
       player.id = 'p' + (nextId++).toString(36);
       // Identidade do aparelho (fica igual ao reconectar): usada só para decidir disputas por itens.
       player.cid = typeof message.cid === 'string' && /^[A-Za-z0-9_-]{8,40}$/.test(message.cid) ? message.cid : player.id;
       player.name = cleanName(message.name);
       player.room = code; player.state = null; player.profile = null;
+      // ADM reconectando já manda o código (e se está no modo espectador): entra escondido, sem aviso de entrada
+      player.admin = false; player.spec = false;
+      if (typeof message.adm === 'string') {
+        const fail = admFails.get(ip);
+        if (message.adm === ADMIN_CODE && !(fail && fail.until > time)) player.admin = true;
+        else if (message.adm !== ADMIN_CODE) { const f = fail && time - (fail.at || 0) < 600000 ? fail : { n: 0, until: 0 }; f.n++; f.at = time; if (f.n >= 5) f.until = time + 600000; admFails.set(ip, f); }
+      }
+      player.spec = player.admin && message.spec === 1;
       room.set(player.id, player);
       send(socket, {
-        t: 'welcome', id: player.id, room: code, now: now(), week: turnWeek(code), refilled: worldOf(code).refilled === true, max: MAX_ROOM_PLAYERS, caps: ['world1', 'zk1', 'zm1', 'zh1', 'rev1', 'car1', 'gnd1', 'loot2', 'ack1', 'rtc1', 'carp1', 'week1'], ...(ICE_SERVERS ? { ice: ICE_SERVERS } : {}),
+        t: 'welcome', id: player.id, room: code, now: now(), adm: player.admin ? 1 : 0, week: turnWeek(code), refilled: worldOf(code).refilled === true, max: MAX_ROOM_PLAYERS, caps: ['world1', 'zk1', 'zm1', 'zh1', 'rev1', 'car1', 'gnd1', 'loot2', 'ack1', 'rtc1', 'carp1', 'week1'], ...(ICE_SERVERS ? { ice: ICE_SERVERS } : {}),
         world: (w => (expireCorpses(code, w), { doors: w.doors, loot: Object.fromEntries(w.loot), zdead: [...w.zdead], revs: [...w.revs].map(([id, v]) => ({ id, r: v.r, age: Date.now() - v.at, dead: v.dead, taken: [...v.taken] })), revGone: [...w.revGone.keys()], cars: Object.fromEntries(w.cars), ground: [...w.ground] }))(worldOf(code)),
-        players: [...room.values()].filter(other => other !== player).map(other => ({ id: other.id, name: other.name, p: other.profile, d: other.state, st: other.stateAt })),
+        players: [...room.values()].filter(other => other !== player && !other.spec).map(other => ({ id: other.id, name: other.name, p: other.profile, d: other.state, st: other.stateAt })),
       });
-      broadcast(room, { t: 'join', id: player.id, name: player.name }, player);
+      if (!player.spec) broadcast(room, { t: 'join', id: player.id, name: player.name }, player);
       return;
     }
 
@@ -342,6 +383,7 @@ wss.on('connection', socket => {
 
     if (message.t === 's') {
       if (!isObject(message.d) || data.length > MAX_STATE_BYTES) return;
+      if (message.d.spec !== undefined && !(player.admin && message.d.spec === 1)) delete message.d.spec;   // espectador: só ADM
       // Posição precisa ser um número de verdade: lixo (NaN, infinito) não é guardado nem repassado,
       // então um cliente adulterado não consegue aparecer em lugar nenhum no mapa dos outros.
       const _d = message.d;
@@ -359,6 +401,16 @@ wss.on('connection', socket => {
       const _sx = message.d.x, _sz = message.d.z;
       player.lastPos = (Number.isFinite(_sx) && Number.isFinite(_sz)) ? { x: _sx, z: _sz, rs: message.d.rs | 0, veh: !!message.d.veh, t: time } : null;
       player.state = message.d; player.stateAt = now();
+      if (message.d.spec === 1) {
+        // ADM no modo espectador: os outros deixam de receber o estado dele (some para todos, como se saísse)
+        if (!player.spec) { player.spec = true; broadcast(room, { t: 'leave', id: player.id }, player); }
+        return;
+      }
+      if (player.spec) {
+        player.spec = false;
+        broadcast(room, { t: 'join', id: player.id, name: player.name }, player);
+        if (player.profile) broadcast(room, { t: 'p', id: player.id, d: player.profile }, player);
+      }
       broadcast(room, { t: 's', id: player.id, st: player.stateAt, d: message.d }, player);
       // Carro que este jogador está dirigindo: a sala guarda a última posição dele (e da carreta puxada),
       // então quem entrar depois, ou quem ficar quando o motorista cair, vê o carro onde ele realmente está.
@@ -379,7 +431,7 @@ wss.on('connection', socket => {
       player.lastProfile = time;
       if (typeof message.d.name === 'string') { player.name = cleanName(message.d.name); message.d.name = player.name; }
       player.profile = message.d;
-      broadcast(room, { t: 'p', id: player.id, d: message.d }, player);
+      if (!player.spec) broadcast(room, { t: 'p', id: player.id, d: message.d }, player);
     } else if (message.t === 'z') {
       // Posições dos zumbis que este jogador está simulando: só retransmite, nada é guardado.
       if (!Array.isArray(message.list) || data.length > 12288) return;
@@ -404,6 +456,45 @@ wss.on('connection', socket => {
       const a = player.state, b = other.state;
       if (message.d.k !== 'bye' && a && b && [a.x, a.z, b.x, b.z].every(Number.isFinite) && Math.hypot(a.x - b.x, a.z - b.z) > RTC_RANGE) return;
       send(other.socket, { t: 'rtc', from: player.id, d: message.d });
+    } else if (message.t === 'adm') {
+      const fail = admFails.get(ip);
+      if (fail && fail.until > time) { send(socket, { t: 'adm', ok: false, msg: 'Muitas tentativas erradas. Espere alguns minutos.' }); return; }
+      if (typeof message.code === 'string' && message.code === ADMIN_CODE) {
+        player.admin = true; admFails.delete(ip);
+        send(socket, { t: 'adm', ok: true, bans: liveBans(time) });
+      } else {
+        const f = fail && time - (fail.at || 0) < 600000 ? fail : { n: 0, until: 0 };
+        f.n++; f.at = time; if (f.n >= 5) f.until = time + 600000; admFails.set(ip, f);
+        player.admin = false; send(socket, { t: 'adm', ok: false, msg: 'Código de ADM incorreto.' });
+      }
+    } else if (message.t === 'bans') {
+      // o ADM guarda a lista no aparelho e a reenvia ao entrar: se o servidor reiniciar, os banimentos voltam
+      if (!player.admin || !Array.isArray(message.list)) return;
+      let any = false; for (const b of message.list.slice(0, 300)) any = mergeBan(b, time) || any;
+      if (any) saveBans();
+    } else if (message.t === 'ban' || message.t === 'unban') {
+      const name = cleanName(message.name);
+      if (!player.admin) { send(socket, { t: 'adm', k: message.t, ok: false, msg: 'Só o ADM pode banir.' }); return; }
+      if (!String(message.name ?? '').trim()) { send(socket, { t: 'adm', k: message.t, ok: false, msg: 'Use /' + message.t + ' apelido.' }); return; }
+      const key = banKey(name);
+      if (message.t === 'unban') {
+        const had = bans.delete(key); saveBans();
+        send(socket, { t: 'adm', k: 'unban', ok: had, name, msg: had ? name + ' não está mais banido.' : name + ' não estava banido.' });
+        return;
+      }
+      const targets = [];
+      for (const r of rooms.values()) for (const other of r.values()) if (banKey(other.name) === key) targets.push(other);
+      if (targets.some(other => other === player || other.admin)) { send(socket, { t: 'adm', k: 'ban', ok: false, name, msg: 'Não dá para banir um ADM.' }); return; }
+      mergeBan({ name, cids: targets.map(other => other.cid).filter(Boolean), until: time + BAN_MS }, time); saveBans();
+      const b = bans.get(key);
+      for (const other of targets) {
+        const where = other.room && rooms.get(other.room);
+        leave(other);
+        try { send(other.socket, { t: 'err', code: 'banned', until: b.until, msg: banMessage(b) }); } catch {}
+        setTimeout(() => { try { other.socket.terminate(); } catch {} }, 300);
+        if (where && where.size) broadcast(where, { t: 'c', id: '', name: 'Servidor', m: name + ' foi banido do servidor por 15 dias.' }, null);
+      }
+      send(socket, { t: 'adm', k: 'ban', ok: true, name, until: b.until, online: targets.length, bans: liveBans(time), msg: name + ' foi banido por 15 dias' + (targets.length ? '.' : ' (não estava no servidor; não entra com esse apelido).') });
     } else if (message.t === 'c') {
       const text = String(message.m ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_CHAT_CHARS);
       if (text && time - player.lastChat >= CHAT_COOLDOWN_MS) { player.lastChat = time; broadcast(room, { t: 'c', id: player.id, name: player.name, m: text }, null); }
