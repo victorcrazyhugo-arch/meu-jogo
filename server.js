@@ -50,6 +50,133 @@ const CHAT_COOLDOWN_MS = 600, HELLO_COOLDOWN_MS = 750, PROFILE_COOLDOWN_MS = 350
 const IDLE_MS = 45000;           // sem mensagens => desconecta
 const PROTOCOL = 1;
 
+// ---------- v43: combate entre jogadores e vida controlados pelo servidor ----------
+// A vida de cada jogador da sala fica guardada aqui. O aparelho avisa a vida dele a cada estado: queda de vida
+// (zumbi, sangramento, fome) é aceita na hora; subida só até o ritmo máximo da cura natural do jogo (~5 de vida
+// por minuto, com comida, sono e o traço de cura rápida), com folga. Acerto entre jogadores é um pedido: o servidor
+// confere a arma na mão, a distância, o ritmo de tiro da arma e sorteia o acerto (tiro) com as mesmas regras do
+// jogo; o dano é calculado aqui (com o colete de quem leva) e só então avisado à sala. Vida zerada aqui = morto
+// para todos, mesmo que o aparelho diga outra coisa, até renascer.
+// <pvp43-tabela>
+// Gerado por src/gerar_pvp43_servidor.mjs a partir das regras do jogo. Não editar à mão.
+const PVP43 = {"maxXp":1000,"aim":{"closeRange":5,"noviceClose":0.85,"noviceFar":0.1,"expertClose":0.95,"expertFar":0.75,"shotsPerXP":10},"fire":{"c137":{"r":110,"d":90,"fi":1500},"mosin":{"r":160,"d":130,"fi":2200},"svd":{"r":120,"d":95,"fi":650},"sks":{"r":85,"d":70,"fi":550},"ak74":{"r":75,"d":48,"fi":92},"mpg5":{"r":28,"d":32,"fi":110},"m16":{"r":40,"d":42,"fi":95},"berett":{"r":22,"d":34,"fi":340},"pistol":{"r":15,"d":28,"fi":400},"rsmith38":{"r":15,"d":34,"fi":480},"revolver":{"r":15,"d":38,"fi":480},"shotgun":{"r":9,"d":140,"fi":1350},"doublebarrel":{"r":9,"d":180,"fi":700}},"melee":{"hatchet":{"r":1.35,"raw":[46,46,62],"pvp":[20,20,24]},"baton":{"r":1.4,"raw":[35,35,47],"pvp":[17,17,21]},"hammer":{"r":1.18,"raw":[28,28,38],"pvp":[14,14,17]},"wrench":{"r":1.2,"raw":[31,31,42],"pvp":[15,15,18]},"screwdriver":{"r":1,"raw":[18,18,24],"pvp":[11,11,13]},"bat":{"r":1.65,"raw":[32,32,43],"pvp":[16,16,18]},"bat_nails":{"r":1.65,"raw":[42,42,57],"pvp":[19,19,23]},"axe":{"r":1.65,"raw":[54,54,73],"pvp":[22,22,25]},"fire_axe":{"r":1.65,"raw":[68,68,92],"pvp":[25,25,28]},"shovel":{"r":1.75,"raw":[44,44,59],"pvp":[20,20,23]},"hoe":{"r":1.95,"raw":[41,41,55],"pvp":[19,19,22]},"handsaw":{"r":1.3,"raw":[34,34,46],"pvp":[16,16,19]},"cleaver":{"r":1.1,"raw":[33,33,45],"pvp":[16,16,19]},"scissors":{"r":0.98,"raw":[15,15,20],"pvp":[9,9,12]},"knife":{"r":1.05,"raw":[24,24,32],"pvp":[13,13,16]},"military_knife":{"r":1.05,"raw":[36,36,49],"pvp":[18,18,21]},"crowbar":{"r":1.5,"raw":[38,38,51],"pvp":[18,18,21]},"machete":{"r":1.6,"raw":[46,46,62],"pvp":[20,20,24]},"rollingpin":{"r":1.15,"raw":[12,12,16],"pvp":[8,8,10]},"fryingpan":{"r":1.18,"raw":[16,16,22],"pvp":[10,10,12]}},"vests":{"police_vest":"policeVest","military_vest":"militaryVest","tactical_vest_black":"militaryVest"},"scopes":{"scope2x43":{"range":1.15,"hit":0.1},"scope4x43":{"range":1.35,"hit":0.2},"scope8x43":{"range":1.6,"hit":0.3}},"scopeFits":{"sks":["scope2x43","scope4x43","scope8x43"],"c137":["scope2x43","scope4x43","scope8x43"],"mosin":["scope2x43","scope4x43","scope8x43"],"m16":["scope2x43","scope4x43"],"ak74":["scope2x43","scope4x43"]},"killRange":{"shotgun":6,"doublebarrel":7,"m16":12,"svd":70,"c137":70,"sks":30,"mosin":90,"ak74":16},"farDamage":{"shotgun":55,"doublebarrel":60,"m16":40,"svd":75,"c137":75,"sks":62,"mosin":85,"ak74":46},"vestShot":{"policeVest":0.5,"militaryVest":0.7},"vestPierce":{"svd":0.4,"c137":0.4,"sks":0.5,"mosin":0.3,"m16":0.7,"ak74":0.62,"shotgun":0.7,"doublebarrel":0.7}};
+// </pvp43-tabela>
+const PVP_HEAL_CAP = 10, PVP_HEAL_RATE = 0.2;   // reserva de 10 de vida e +0,2 por segundo (a cura natural máxima é ~0,09/s)
+const PVP_MARK_MS = 6 * 60000;
+// sair e entrar de novo não enche a vida: a vida de quem saiu fica guardada pelo aparelho (cid) por 10 minutos
+const pvpLeft = new Map(), PVP_LEFT_MS = 10 * 60000;                   // morrer até 6 min depois de ser ferido por um jogador conta como morte por PvP
+const pvpClamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const pvpRange = (w, mk, sc) => (PVP43.fire[w]?.r ?? 9) * (mk ? 1.3 : 1) * (sc ? PVP43.scopes[sc].range : 1);
+function pvpHitChance(xp, dist, w, mk, drunk, sc) {
+  const A = PVP43.aim; if (!PVP43.fire[w] || !(dist >= 0)) return 0;
+  const progress = pvpClamp(Math.floor(xp), 0, PVP43.maxXp) / PVP43.maxXp;
+  const base = mk ? .90 : A.noviceClose, near = base + (A.expertClose - base) * progress;
+  const baseFar = mk ? .35 : A.noviceFar, far = baseFar + (A.expertFar - baseFar) * progress;
+  const range = pvpRange(w, mk, sc), guaranteed = Math.min(range * .5, 2 + 2 * progress + (mk ? .5 : 0));
+  let c;
+  if (dist <= guaranteed) c = 1;
+  else if (dist < A.closeRange) c = 1 - (1 - near) * (dist - guaranteed) / (A.closeRange - guaranteed);
+  else {
+    const falloff = pvpClamp((dist - A.closeRange) / Math.max(.001, range - A.closeRange), 0, 1), s = sc ? PVP43.scopes[sc] : null;
+    const n2 = s ? near + (1 - near) * s.hit * .5 : near, f2 = s ? far + (1 - far) * s.hit : far; c = n2 + (f2 - n2) * falloff;
+  }
+  const L = pvpClamp(drunk | 0, 0, 4); return L ? Math.min(c, L >= 2 ? .9 : 1) * Math.max(.3, 1 - .15 * L) : c;
+}
+const pvpItem = (p, id) => Array.isArray(p.profile?.items) ? p.profile.items.find(i => i && String(i.id) === String(id) && !i.consumed) : null;
+function pvpScope(p, w) { const t = pvpItem(p, p.state?.hd)?.scope43?.type; return t && PVP43.scopes[t] && (PVP43.scopeFits[w] || []).includes(t) ? t : null; }
+function pvpVest(p) { const id = p.profile?.equipment?.vest; if (id == null) return null; const it = pvpItem(p, id); return PVP43.vests[it?.weaponId ?? it?.type] || null; }
+function pvpFireDamage(w, dist) {
+  if (Object.hasOwn(PVP43.killRange, w)) {
+    const kill = PVP43.killRange[w]; if (dist <= kill) return { kill: true, damage: 100 };
+    const spread = w === 'shotgun' || w === 'doublebarrel';
+    return { kill: false, damage: Math.round(PVP43.farDamage[w] * (spread ? Math.max(.35, 1 - (dist - kill) / 8) : 1)) };
+  }
+  return { kill: false, damage: Math.round(pvpClamp(PVP43.fire[w]?.d ?? 30, 5, 45)) };
+}
+function pvpDeathNotice(room, victim, how, by, w) {
+  broadcast(room, { t: 'death', v: victim.id, name: victim.name, by: by ? by.id : '', bn: by ? by.name : '', w: w || '', how });
+}
+// Vida informada pelo aparelho -> vida guardada aqui (e a que os outros recebem).
+function pvpLedger(room, player, d, time) {
+  const rep = pvpClamp(Math.round(Number(d.hp)), 0, 100), rs = d.rs | 0;
+  // renasceu: morto aqui e o aparelho volta com vida, com o contador de mortes trocado ou depois de ficar
+  // pelo menos 4 s mostrando morto (personagem novo). Morrer e voltar na hora não enche a vida.
+  const revive = !(player.hpL > 0) && rep > 0 && (rs !== player.hpRs || (player.zeroSince > 0 && time - player.zeroSince >= 4000));
+  if (rep <= 0) { if (!player.zeroSince) player.zeroSince = time; } else player.zeroSince = 0;
+  // primeiro aviso, ou renasceu
+  if (player.hpL == null || revive || (rs !== player.hpRs && !(player.hpL > 0))) {
+    let start = rep;
+    const old = player.hpL == null && player.cid ? pvpLeft.get(player.cid) : null;
+    if (old) {
+      pvpLeft.delete(player.cid);
+      // voltou vivo (mesmo contador de mortes): só a cura que daria tempo de ter, com a reserva
+      if (old.hp > 0 && old.rs === rs && Date.now() - old.at < PVP_LEFT_MS && !player.admin)
+        start = Math.min(rep, old.hp + PVP_HEAL_CAP + (Date.now() - old.at) / 1000 * PVP_HEAL_RATE);
+    }
+    player.hpL = start; player.hpRs = rs; player.healTok = start < rep ? 0 : PVP_HEAL_CAP; player.healAt = time; player.deadNoted = start <= 0; player.pvpMark = null;
+    d.hp = start > 0 ? Math.max(1, Math.round(start)) : 0;
+    if (rep > d.hp + 2) { player.hpFixAt = time; send(player.socket, { t: 'hp', hp: d.hp, rs }); }
+    return;
+  }
+  player.hpRs = rs;
+  player.healTok = Math.min(PVP_HEAL_CAP, player.healTok + (time - player.healAt) / 1000 * PVP_HEAL_RATE); player.healAt = time;
+  if (player.admin) player.hpL = rep;                                     // ADM é imortal (conferido pelo servidor)
+  else if (rep < player.hpL) player.hpL = rep;                            // dano de zumbi, sangramento, fome...
+  else if (rep > player.hpL && player.hpL > 0) { const g = Math.min(rep - player.hpL, player.healTok); player.hpL += g; player.healTok -= g; }
+  d.hp = player.hpL > 0 ? Math.max(1, Math.round(player.hpL)) : 0;
+  if (player.hpL <= 0 && !player.deadNoted) {
+    player.deadNoted = true;
+    const m = player.pvpMark && time - player.pvpMark.at < PVP_MARK_MS && room.get(player.pvpMark.by) ? player.pvpMark : null;
+    pvpDeathNotice(room, player, m ? 2 : 0, m ? room.get(m.by) : null, m ? m.w : '');
+  }
+  // o aparelho diz que tem mais vida do que o servidor aceita: ele é corrigido
+  if (!player.admin && rep > d.hp + 2 && time - (player.hpFixAt || 0) > 900) { player.hpFixAt = time; send(player.socket, { t: 'hp', hp: d.hp, rs }); }
+}
+// Pedido de acerto: {t:'pv', to, w, k: 0 tiro | 1 golpe, d: distância vista por quem atacou, xp, mk, raw, cb}
+const pvpWhy = process.env.PVP43_DEBUG ? (r, x) => console.log('[pvp]', r, x === undefined ? '' : JSON.stringify(x)) : () => {};
+function pvpClaim(room, player, m, time) {
+  pvpWhy('pedido', m);
+  const target = room.get(String(m.to)); if (!target || target === player || player.spec || target.spec) return pvpWhy('recusa 1', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]});
+  const a = player.state, b = target.state, fresh = now() - 3000;
+  if (!a || !b || a.veh || b.veh || player.stateAt < fresh || target.stateAt < fresh) return pvpWhy('recusa 2', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]});
+  if (![a.x, a.z, b.x, b.z].every(Number.isFinite) || !(player.hpL > 0) || !(target.hpL > 0)) return pvpWhy('recusa 3', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]});
+  const kind = m.k === 1 ? 1 : 0; let w = typeof m.w === 'string' ? m.w.slice(0, 24) : '';
+  const held = x => x === a.w || x === player.prevW;                     // arma da mão (agora ou no aviso anterior)
+  if (kind === 0) { if (!PVP43.fire[w] || !held(w)) return pvpWhy('recusa 4', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]}); }
+  else { if (PVP43.fire[w]) return pvpWhy('recusa 5', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]}); if (!PVP43.melee[w]) w = ''; if (w && !held(w)) return pvpWhy('recusa 6', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]}); }
+  const real = Math.hypot(a.x - b.x, a.z - b.z), seen = Number.isFinite(m.d) ? pvpClamp(m.d, 0, 400) : real;
+  const dist = Math.max(seen, real - 2.5);                                // atraso da rede: até 2,5 m de diferença
+  const mk = m.mk === 1 || m.mk === true, sc = kind === 0 ? pvpScope(player, w) : null;
+  // ritmo: tiro no ritmo da arma (com folga para o atraso); golpe no máximo um a cada 0,28 s
+  if (kind === 0) {
+    const fi = Math.max(60, PVP43.fire[w].fi * .8);
+    player.fireTok = Math.min(2, (player.fireTok ?? 2) + (time - (player.fireAt || time)) / fi); player.fireAt = time;
+    if (player.fireTok < 1) return pvpWhy('recusa 7', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]}); player.fireTok -= 1;
+    if (dist > pvpRange(w, mk, sc) + 3) return pvpWhy('recusa 8', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]});
+  } else {
+    if (time - (player.meleeAt || 0) < 280) return pvpWhy('recusa 9', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]}); player.meleeAt = time;
+    if (dist > (PVP43.melee[w]?.r ?? 1.2) + 2.2) return pvpWhy('recusa 10', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]});
+  }
+  if (target.admin) return pvpWhy('recusa 11', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]});                                               // ADM é imortal
+  let dmg, kill = false, armor = 0, big;
+  if (kind === 0) {
+    if (Math.random() >= pvpHitChance(Number(m.xp) || 0, dist, w, mk, a.dk, sc)) return pvpWhy('recusa 12', {w: m.w, a: player.state?.w, pw: player.prevW, hpA: player.hpL, hpB: target?.hpL, st: [now() - (player.stateAt||0), now() - (target?.stateAt||0)]});   // errou
+    const r = pvpFireDamage(w, dist), vest = pvpVest(target);
+    armor = vest ? PVP43.vestShot[vest] * (PVP43.vestPierce[w] ?? 1) : 0;
+    if (armor > 0) dmg = Math.max(1, Math.round((r.kill ? 100 : r.damage) * (1 - armor))); else { dmg = r.damage; kill = r.kill; }
+    big = Object.hasOwn(PVP43.killRange, w);
+  } else {
+    const cb = pvpClamp(m.cb | 0, 0, 2), t = PVP43.melee[w];
+    dmg = t ? Math.round(pvpClamp(t.pvp[cb] * pvpClamp((Number(m.raw) || t.raw[cb]) / t.raw[cb], .3, 1), 3, 60)) : 8;
+    big = cb === 2;
+  }
+  target.hpL = kill ? 0 : Math.max(0, target.hpL - dmg);
+  target.pvpMark = { by: player.id, w, at: time };
+  const len = real || 1, dx = Math.round((b.x - a.x) / len * 100) / 100, dz = Math.round((b.z - a.z) / len * 100) / 100;
+  broadcast(room, { t: 'hit', by: player.id, to: target.id, w, k: kind, dmg, kill: target.hpL <= 0 ? 1 : 0, ar: Math.round(armor * 100) / 100, dx, dz, big: big ? 1 : 0 });
+  if (target.hpL <= 0 && !target.deadNoted) { target.deadNoted = true; pvpDeathNotice(room, target, 1, player, w); }
+}
+
 const started = Date.now();
 const now = () => Math.round(performance.now());
 const rooms = new Map();         // código -> Map(id -> player)
@@ -272,6 +399,11 @@ function expireCorpses(code, world, time = Date.now()) {
 }
 function leave(player) {
   if (!player.room) return;
+  if (player.cid && player.hpL != null) {
+    if (pvpLeft.size > 2000) { const cut = Date.now() - PVP_LEFT_MS; for (const [k, v] of pvpLeft) if (v.at < cut) pvpLeft.delete(k); }
+    pvpLeft.set(player.cid, { hp: player.hpL, rs: player.hpRs | 0, at: Date.now() });
+  }
+  player.hpL = null;
   const room = rooms.get(player.room);
   if (room) {
     room.delete(player.id);
@@ -370,7 +502,7 @@ wss.on('connection', (socket, request) => {
       player.spec = player.admin && message.spec === 1;
       room.set(player.id, player);
       send(socket, {
-        t: 'welcome', id: player.id, room: code, now: now(), adm: player.admin ? 1 : 0, week: turnWeek(code), refilled: worldOf(code).refilled === true, max: MAX_ROOM_PLAYERS, caps: ['world1', 'zk1', 'zm1', 'zh1', 'rev1', 'car1', 'gnd1', 'loot2', 'ack1', 'rtc1', 'carp1', 'week1'], ...(ICE_SERVERS ? { ice: ICE_SERVERS } : {}),
+        t: 'welcome', id: player.id, room: code, now: now(), adm: player.admin ? 1 : 0, week: turnWeek(code), refilled: worldOf(code).refilled === true, max: MAX_ROOM_PLAYERS, caps: ['pvp2', 'world1', 'zk1', 'zm1', 'zh1', 'rev1', 'car1', 'gnd1', 'loot2', 'ack1', 'rtc1', 'carp1', 'week1'], ...(ICE_SERVERS ? { ice: ICE_SERVERS } : {}),
         world: (w => (expireCorpses(code, w), { doors: w.doors, loot: Object.fromEntries(w.loot), zdead: [...w.zdead], revs: [...w.revs].map(([id, v]) => ({ id, r: v.r, age: Date.now() - v.at, dead: v.dead, taken: [...v.taken] })), revGone: [...w.revGone.keys()], cars: Object.fromEntries(w.cars), ground: [...w.ground] }))(worldOf(code)),
         players: [...room.values()].filter(other => other !== player && !other.spec).map(other => ({ id: other.id, name: other.name, p: other.profile, d: other.state, st: other.stateAt })),
       });
@@ -393,13 +525,18 @@ wss.on('connection', (socket, request) => {
       // de volta ao passo máximo, então um cliente adulterado não se teletransporta na frente dos outros
       // (e nenhum jogador honesto é afetado, pois nunca chega perto do limite).
       const prev = player.lastPos;
-      if (prev && Number.isFinite(_d.x) && Number.isFinite(_d.z) && (_d.rs | 0) === prev.rs && !_d.veh && !prev.veh) {
+      // renascer só conta depois de morrer de verdade (vida zerada aqui no servidor): trocar o contador de mortes
+      // estando vivo não libera teletransporte nem devolve a vida
+      const reborn = (_d.rs | 0) !== prev?.rs && !(player.hpL > 0);
+      if (prev && Number.isFinite(_d.x) && Number.isFinite(_d.z) && !reborn && !_d.veh && !prev.veh) {
         const dt = Math.max(0.05, (time - prev.t) / 1000), limit = 20 * dt + 5;
         const dx = _d.x - prev.x, dz = _d.z - prev.z, dist = Math.hypot(dx, dz);
         if (dist > limit) { const k = limit / dist; message.d = { ..._d, x: prev.x + dx * k, z: prev.z + dz * k }; }
       }
       const _sx = message.d.x, _sz = message.d.z;
       player.lastPos = (Number.isFinite(_sx) && Number.isFinite(_sz)) ? { x: _sx, z: _sz, rs: message.d.rs | 0, veh: !!message.d.veh, t: time } : null;
+      if (Number.isFinite(Number(message.d.hp))) pvpLedger(room, player, message.d, time);   // vida: a guardada no servidor
+      player.prevW = player.state?.w;
       player.state = message.d; player.stateAt = now();
       if (message.d.spec === 1) {
         // ADM no modo espectador: os outros deixam de receber o estado dele (some para todos, como se saísse)
@@ -437,8 +574,15 @@ wss.on('connection', (socket, request) => {
       if (!Array.isArray(message.list) || data.length > 12288) return;
       const relay = { t: 'z', id: player.id, list: message.list.slice(0, 48) };
       if (Array.isArray(message.hp) && message.hp.length) relay.hp = message.hp.slice(0, 32);     // vida que mudou
-      if (Array.isArray(message.fx) && message.fx.length) relay.fx = message.fx.slice(0, 24);     // quedas e pulos de janela
+      // quedas e pulos de janela, sangue, tiros em carros. Avisos de dano e de morte entre jogadores ('k' e 'd')
+      // não passam mais por aqui: quem decide acerto, dano e morte é o servidor (mensagens 'pv', 'hit' e 'death').
+      if (Array.isArray(message.fx) && message.fx.length) {
+        const fx = message.fx.filter(e => !(Array.isArray(e) && e[0] === -1 && (e[1] === 'k' || e[1] === 'd'))).slice(0, 24);
+        if (fx.length) relay.fx = fx;
+      }
       broadcast(room, relay, player);
+    } else if (message.t === 'pv') {
+      pvpClaim(room, player, message, time);
     } else if (message.t === 'w') {
       if (data.length > MAX_WORLD_BYTES) return;
       // Confirmação: o jogo reenvia a mudança do mundo que não for confirmada (mensagem descartada pelo limite).
