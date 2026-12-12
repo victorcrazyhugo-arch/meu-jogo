@@ -235,6 +235,20 @@ const OPEN_ROOMS = process.env.OPEN_ROOMS === '1';
 // Mapa mínimo para entrar: a v37 ampliou Cedros, Aurora e Livena. Quem está com o mapa antigo não veria as casas novas
 // (atravessaria as paredes delas), então é avisado para atualizar. MIN_MAP=0 desliga a exigência.
 const MIN_MAP = Math.max(0, Math.floor(Number(process.env.MIN_MAP ?? 37)) || 0);
+// Volta da energia e da água na sala oficial (pedido de 09/12/2026: "volte a água e a energia por 60 dias"). O servidor
+// marca o "dia da volta" com o relógio do jogo da sala e manda para os aparelhos, que contam 60 dias do jogo a partir
+// dele (cada aparelho aplica cada volta uma vez só e guarda no save). O mundo do servidor fica só na memória: depois de
+// reiniciar, ele reaprende o dia com quem já aplicou a volta. Novas voltas só são marcadas até a data de "until".
+const UTILITY_RESTORE43 = { id: 1, days: 60, until: Date.parse('2026-12-14T03:00:00Z') };
+function utilityRestore43(player, d) {
+  if (player.room !== OFFICIAL_ROOM && !OPEN_ROOMS) return;
+  const R = UTILITY_RESTORE43, world = worldOf(player.room);
+  if (world.ue43 !== undefined) return;
+  if (d.ur === R.id && Number.isFinite(d.ue) && d.ue >= 0) world.ue43 = Math.floor(d.ue);          // alguém já aplicou: vale o dia dele
+  else if (Date.now() <= R.until && Number.isFinite(d.tm) && d.tm >= 0) world.ue43 = Math.floor(d.tm);   // volta agora
+  else return;
+  const room = rooms.get(player.room); if (room) broadcast(room, { t: 'ue43', id: R.id, ue: world.ue43, days: R.days }, null);
+}
 function turnWeek(code) {
   if (code !== OFFICIAL_ROOM) return null;
   const world = worldOf(code), week = weekNow();
@@ -502,7 +516,7 @@ wss.on('connection', (socket, request) => {
       player.spec = player.admin && message.spec === 1;
       room.set(player.id, player);
       send(socket, {
-        t: 'welcome', id: player.id, room: code, now: now(), adm: player.admin ? 1 : 0, week: turnWeek(code), refilled: worldOf(code).refilled === true, max: MAX_ROOM_PLAYERS, caps: ['pvp2', 'world1', 'zk1', 'zm1', 'zh1', 'rev1', 'car1', 'gnd1', 'loot2', 'ack1', 'rtc1', 'carp1', 'week1'], ...(ICE_SERVERS ? { ice: ICE_SERVERS } : {}),
+        t: 'welcome', id: player.id, room: code, now: now(), adm: player.admin ? 1 : 0, week: turnWeek(code), refilled: worldOf(code).refilled === true, ...(worldOf(code).ue43 !== undefined ? { ue43: { id: UTILITY_RESTORE43.id, ue: worldOf(code).ue43, days: UTILITY_RESTORE43.days } } : {}), max: MAX_ROOM_PLAYERS, caps: ['pvp2', 'world1', 'zk1', 'zm1', 'zh1', 'rev1', 'car1', 'gnd1', 'loot2', 'ack1', 'rtc1', 'carp1', 'week1'], ...(ICE_SERVERS ? { ice: ICE_SERVERS } : {}),
         world: (w => (expireCorpses(code, w), { doors: w.doors, loot: Object.fromEntries(w.loot), zdead: [...w.zdead], revs: [...w.revs].map(([id, v]) => ({ id, r: v.r, age: Date.now() - v.at, dead: v.dead, taken: [...v.taken] })), revGone: [...w.revGone.keys()], cars: Object.fromEntries(w.cars), ground: [...w.ground] }))(worldOf(code)),
         players: [...room.values()].filter(other => other !== player && !other.spec).map(other => ({ id: other.id, name: other.name, p: other.profile, d: other.state, st: other.stateAt })),
       });
@@ -538,6 +552,7 @@ wss.on('connection', (socket, request) => {
       if (Number.isFinite(Number(message.d.hp))) pvpLedger(room, player, message.d, time);   // vida: a guardada no servidor
       player.prevW = player.state?.w;
       player.state = message.d; player.stateAt = now();
+      try { utilityRestore43(player, message.d); } catch {}
       if (message.d.spec === 1) {
         // ADM no modo espectador: os outros deixam de receber o estado dele (some para todos, como se saísse)
         if (!player.spec) { player.spec = true; broadcast(room, { t: 'leave', id: player.id }, player); }
